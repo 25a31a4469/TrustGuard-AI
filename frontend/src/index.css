@@ -1,0 +1,96 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #F8FAFC;
+    color: #172B4D;
+    font-family: 'Lora', 'Noto Serif Devanagari', 'Noto Serif Telugu', 'Noto Serif Tamil', 'Noto Serif Kannada', 'Noto Serif Malayalam', 'Noto Serif Bengali', Georgia, serif;
+  }
+
+  h1, h2 {
+    font-family: 'Playfair Display', 'Lora', 'Noto Serif Devanagari', 'Noto Serif Telugu', 'Noto Serif Tamil', 'Noto Serif Kannada', 'Noto Serif Malayalam', 'Noto Serif Bengali', Georgia, serif;
+  }
+
+  h3, h4 {
+    font-family: 'Lora', 'Playfair Display', 'Noto Serif Devanagari', 'Noto Serif Telugu', 'Noto Serif Tamil', 'Noto Serif Kannada', 'Noto Serif Malayalam', 'Noto Serif Bengali', Georgia, serif;
+  }
+
+  input, select, textarea, button {
+    font-family: 'Inter', 'Noto Serif Devanagari', 'Noto Serif Telugu', 'Noto Serif Tamil', 'Noto Serif Kannada', 'Noto Serif Malayalam', 'Noto Serif Bengali', system-ui, sans-serif;
+  }
+}
+
+.saas-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 2px 12px rgba(18, 59, 112, 0.05);
+}
+
+.saas-card-hover {
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.saas-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: #93C5FD;
+  box-shadow: 0 12px 28px rgba(18, 59, 112, 0.10);
+}
+
+/* Keep compatibility class name mapped cleanly to pure white card */
+.glass-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 2px 12px rgba(18, 59, 112, 0.05);
+}
+
+.glass-card-hover {
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.glass-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: #93C5FD;
+  box-shadow: 0 12px 28px rgba(18, 59, 112, 0.10);
+}
+
+.royal-subtle-bg {
+  background-color: #F8FAFC;
+  background-image:
+    radial-gradient(circle at 12% 10%, rgba(219, 234, 254, 0.55) 0%, transparent 40%),
+    radial-gradient(circle at 88% 8%, rgba(219, 234, 254, 0.45) 0%, transparent 38%);
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2563EB;
+}
+
+/* Leaflet light theme overrides for Royal Blue + White */
+.leaflet-container {
+  background: #EFF6FF !important;
+  font-family: 'Inter', system-ui, sans-serif !important;
+}
+.tg-div-icon {
+  background: transparent;
+  border: none;
+}
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: #FFFFFF !important;
+  color: #172B4D !important;
+  border: 1px solid #BFDBFE;
+  box-shadow: 0 10px 25px rgba(18, 59, 112, 0.16) !important;
+}
