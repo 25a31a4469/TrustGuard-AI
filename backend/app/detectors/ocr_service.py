@@ -1,3 +1,4 @@
+
 """
 OCR Service for TRUSTGUARD AI (Images + Scanned & Digital PDFs).
 
@@ -28,6 +29,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import cv2
 import numpy as np
 
@@ -271,6 +273,188 @@ def _try_rapid_ocr_subprocess(proc_img: np.ndarray) -> Dict[str, Any]:
                 pass
 
 
+_CLAIM_PROTECTION_WORDS = {
+    "said", "says", "announced", "announces", "announce", "banned", "banning", "ban",
+    "claim", "claims", "claimed", "confirm", "confirmed", "confirms", "warning", "warn",
+    "warns", "alert", "breaking", "news", "urgent", "forward", "forwarded", "share",
+    "arrested", "killed", "died", "injured", "scam", "fraud", "fake", "hoax", "rumor",
+    "rumour", "official", "government", "govt", "minister", "ministry", "police", "court",
+    "supreme", "rbi", "who", "nasa", "pib", "hospital", "patients", "cure", "medicine",
+    "vaccine", "virus", "disease", "election", "scheme", "yojana", "rupee", "rupees",
+    "inr", "lakh", "crore", "million", "billion", "free", "cashback", "subsidy",
+    "account", "bank", "otp", "link", "order", "ordered", "notice", "circular", "today",
+    "tonight", "tomorrow", "yesterday", "reportedly", "sources", "leak", "secret",
+    "blocked", "suspended", "outage", "breach", "hacked", "leaked",
+}
+
+_UI_CHROME_PHRASES = {
+    "login", "log in", "sign in", "sign up", "register", "logout", "log out",
+    "login vercel", "vercel", "netlify", "render", "backend active", "backend connected",
+    "api connected", "api active", "waking backend", "system healthy", "operational",
+    "decision support system", "clinical decision support", "clinical decision support system",
+    "cdss", "medical dashboard", "patient dashboard", "doctor dashboard", "health dashboard",
+    "vitals monitor", "vital signs", "heart rate", "blood pressure", "spo2", "respiratory rate",
+    "opd queue", "bed occupancy", "lab reports", "lab results", "patient id", "mrn",
+    "icd-10", "icd 10", "triage level", "select patient", "clinical notes", "diagnosis summary",
+    "appointment slots", "appointments", "prescriptions", "dashboard", "home", "settings",
+    "profile", "menu", "navigation", "search", "notifications", "loading", "submit", "cancel",
+    "reload", "refresh", "new tab", "bookmarks", "extensions", "devtools", "inspect",
+    "type a message", "send a message", "voice message", "all rights reserved",
+    "skip to content", "toggle navigation",
+}
+
+_UI_CHROME_TOKENS = {
+    "login", "sign", "in", "up", "logout", "register", "vercel", "netlify", "render",
+    "localhost", "127.0.0.1", "backend", "frontend", "active", "connected", "api",
+    "operational", "decision", "support", "system", "medical", "clinical", "patient",
+    "patients", "vitals", "monitor", "bpm", "spo2", "mmhg", "opd", "queue", "triage",
+    "dashboard", "home", "settings", "profile", "menu", "navigation", "nav", "tab",
+    "bookmarks", "devtools", "inspect", "reload", "refresh", "admin", "panel", "sidebar",
+    "lab", "reports", "results", "icd", "10", "mrn", "hr", "bp", "temp", "rr",
+}
+
+
+_UI_CHROME_COMPACT = {re.sub(r"[^a-z0-9]+", "", p) for p in _UI_CHROME_PHRASES}
+
+
+def _has_unicode_letter_or_digit(text: str) -> bool:
+    return any(unicodedata.category(ch)[0] in ("L", "N") for ch in text)
+
+
+def _has_non_latin_letter(text: str) -> bool:
+    return any(ord(ch) > 127 and unicodedata.category(ch).startswith("L") for ch in text)
+
+
+def _dedupe_consecutive_words(line: str) -> str:
+    tokens = line.split()
+    if len(tokens) < 2:
+        return line
+    out: List[str] = []
+    prev_norm = ""
+    for tok in tokens:
+        if re.fullmatch(r"[|\\/=_~^*•·§¶<>\[\]{}]{1,6}", tok):
+            continue
+        norm = tok.strip(".,!?:;\"'()[]{}").lower()
+        has_letter = any(unicodedata.category(ch).startswith("L") for ch in norm)
+        if has_letter and len(norm) >= 2 and norm == prev_norm:
+            continue
+        out.append(tok)
+        prev_norm = norm if norm else prev_norm
+    return " ".join(out).strip()
+
+
+def _is_irrelevant_chrome_line(line: str) -> bool:
+    s = line.strip()
+    if not s or not _has_unicode_letter_or_digit(s):
+        return True
+
+    # Always preserve non-Latin / Indian regional script lines containing actual letters
+    if _has_non_latin_letter(s):
+        return False
+
+    # Split CamelCase merged UI tokens (e.g. LoginVercel -> Login Vercel) for inspection only
+    spaced_for_check = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)
+    low = re.sub(r"\s+", " ", spaced_for_check.lower()).strip()
+
+    # Pure single isolated non-digit character (OCR border/icon artifact)
+    if len(low) == 1 and not low.isdigit():
+        return True
+
+    # Local dev / browser URL bar fragments like localhost5173, localhost:5173, 127.0.0.1:8000
+    if re.fullmatch(r"(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0)[:/]?\d{2,5}(?:/[\w\-./?=&]*)?", low):
+        return True
+
+    # Phone status bar only (clock / signal / battery percentage)
+    if re.fullmatch(r"(?:\d{1,2}:\d{2}(?:\s?(?:am|pm))?|4g|5g|lte|volte|wi-?fi|\d{1,3}%|\s)+", low):
+        return True
+
+    words = re.findall(r"[a-z0-9]+", low)
+    if not words:
+        return True
+
+    # Protect genuine sentences or claim-bearing lines (including those mentioning Login/Vercel/Backend/Dashboard)
+    if len(words) >= 6:
+        return False
+    if any(w in _CLAIM_PROTECTION_WORDS for w in words):
+        return False
+    if re.search(r"[.!?]$", s) and len(words) >= 3:
+        return False
+
+    # Short UI/dashboard chrome phrases (spaced or space-collapsed like DECISIONSUPPORTSYSTEM)
+    stripped_phrase = re.sub(r"[^a-z0-9.\s-]+", " ", low).strip()
+    stripped_phrase = re.sub(r"\s+", " ", stripped_phrase)
+    compact_phrase = re.sub(r"[^a-z0-9]+", "", low)
+    if stripped_phrase in _UI_CHROME_PHRASES or compact_phrase in _UI_CHROME_COMPACT:
+        return True
+
+    # Short line made exclusively of localhost/dev/dashboard UI chrome tokens
+    is_dev_or_chrome_token = lambda w: (
+        w in _UI_CHROME_TOKENS
+        or bool(re.fullmatch(r"localhost\d*", w))
+        or bool(re.fullmatch(r"(?:\d{2,5})", w) and "localhost" in stripped_phrase)
+    )
+    if len(words) <= 5 and all(is_dev_or_chrome_token(w) for w in words):
+        return True
+
+    # Unrelated clinical/medical dashboard readout line without sentence context (e.g. "BP 120/80 mmHg", "SpO2 98%")
+    if re.fullmatch(r"(?:bp|hr|spo2|temp|rr|bmi|pid|mrn|bed|opd|heart rate|blood pressure)[:\s]*[\d./%-]+\s*(?:mm\s?hg|bpm|%|°?[cf])?", low):
+        return True
+
+    return False
+
+
+def clean_ocr_text(raw_text: str) -> str:
+    """
+    Lightweight OCR post-processing for display clarity:
+    - Removes isolated OCR noise symbols & meaningless characters.
+    - Deduplicates consecutive repeated words and duplicate UI labels.
+    - Filters obvious non-claim browser/dev/dashboard chrome lines (e.g. localhost5173,
+      Login Vercel, Backend Active, DECISION SUPPORT SYSTEM, short medical dashboard readouts)
+      while preserving genuine sentences, entities, numbers, multilingual scripts, and claims.
+    - Falls back to whitespace-normalized raw_text if nothing remains so evidence is never lost.
+    """
+    if not raw_text or not raw_text.strip():
+        return ""
+
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", normalized)
+
+    cleaned_lines: List[str] = []
+    prev_line_norm = ""
+    seen_short_lines: set[str] = set()
+
+    for raw_line in normalized.split("\n"):
+        line = re.sub(r"[ \t]+", " ", raw_line).strip()
+        if not line:
+            continue
+        line = _dedupe_consecutive_words(line)
+        if not line:
+            continue
+
+        line = re.sub(r"^[|\\/=_~^*•·§¶<>]+\s*", "", line)
+        line = re.sub(r"\s*[|\\/=_~^*•·§¶<>]+$", "", line).strip()
+        if not line or _is_irrelevant_chrome_line(line):
+            continue
+
+        line_norm = re.sub(r"\s+", " ", line.lower()).strip()
+        if line_norm == prev_line_norm:
+            continue
+
+        word_count = len(line_norm.split())
+        if word_count <= 3:
+            if line_norm in seen_short_lines:
+                continue
+            seen_short_lines.add(line_norm)
+
+        cleaned_lines.append(line)
+        prev_line_norm = line_norm
+
+    cleaned = "\n".join(cleaned_lines).strip()
+    if cleaned:
+        return cleaned
+    return re.sub(r"[ \t]+", " ", normalized).strip()
+
+
 def _ocr_bgr_array(img: np.ndarray) -> Dict[str, Any]:
     height, width = img.shape[:2]
     max_dim = max(height, width)
@@ -310,6 +494,8 @@ def _ocr_bgr_array(img: np.ndarray) -> Dict[str, Any]:
         return {
             "success": False,
             "text": "",
+            "raw_text": "",
+            "cleaned_text": "",
             "lines": [],
             "line_count": 0,
             "avg_confidence": 0.0,
@@ -317,9 +503,12 @@ def _ocr_bgr_array(img: np.ndarray) -> Dict[str, Any]:
             "error": f"No OCR engine succeeded ({'; '.join(errors)})",
         }
 
+    raw_text = ocr_out.get("text", "")
     return {
         "success": True,
-        "text": ocr_out.get("text", ""),
+        "text": raw_text,
+        "raw_text": raw_text,
+        "cleaned_text": clean_ocr_text(raw_text),
         "lines": ocr_out.get("lines", []),
         "line_count": len(ocr_out.get("lines", [])),
         "avg_confidence": ocr_out.get("avg_confidence", 0.0),
@@ -401,6 +590,8 @@ def extract_text_from_pdf_bytes(pdf_bytes: bytes, filename: str = "document.pdf"
         return {
             "success": True,
             "text": digital_text,
+            "raw_text": digital_text,
+            "cleaned_text": clean_ocr_text(digital_text),
             "lines": lines_list,
             "line_count": len(lines_list),
             "avg_confidence": 99.0,
@@ -464,6 +655,8 @@ def extract_text_from_pdf_bytes(pdf_bytes: bytes, filename: str = "document.pdf"
     return {
         "success": True,
         "text": combined,
+        "raw_text": combined,
+        "cleaned_text": clean_ocr_text(combined),
         "lines": ocr_lines,
         "line_count": len(ocr_lines),
         "avg_confidence": avg_c,

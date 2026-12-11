@@ -260,10 +260,23 @@ export const FakeNewsPage: React.FC = () => {
               ))}
             </div>
 
-            {resData.ocr?.text && (
+            {(resData.ocr?.cleaned_text || resData.ocr?.text) && (
               <div className="mt-4 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF]/60 p-3.5 text-xs">
                 <div className="font-sans font-bold text-[#123B70]">Extracted OCR Text ({resData.ocr.engine})</div>
-                <p className="mt-1 whitespace-pre-line font-serif text-[#334155]">{resData.ocr.text}</p>
+                <p className="mt-1 whitespace-pre-line font-serif text-[#334155]">
+                  {resData.ocr.cleaned_text || resData.ocr.text}
+                </p>
+                {resData.ocr.raw_text &&
+                  resData.ocr.raw_text.trim() !== (resData.ocr.cleaned_text || resData.ocr.text).trim() && (
+                    <details className="mt-2 border-t border-[#BFDBFE]/80 pt-2">
+                      <summary className="cursor-pointer font-sans text-[11px] font-semibold text-[#2563EB] hover:underline">
+                        View raw OCR text
+                      </summary>
+                      <p className="mt-1.5 whitespace-pre-line font-mono text-[11px] text-[#475569]">
+                        {resData.ocr.raw_text}
+                      </p>
+                    </details>
+                  )}
               </div>
             )}
 
