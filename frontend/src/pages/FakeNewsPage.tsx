@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ExternalLink, FileImage, Loader2, Newspaper, SearchCheck } from 'lucide-react';
+import { ExternalLink, FileImage, Loader2, Newspaper, SearchCheck, Trash2 } from 'lucide-react';
 import { api } from '../services/api';
 import { useApp } from '../context/AppContext';
 import { ScanResponse } from '../types';
@@ -15,10 +15,27 @@ export const FakeNewsPage: React.FC = () => {
   const [headline, setHeadline] = useState('');
   const [text, setText] = useState('');
   const [imageFile, setImageFile] = useState<File | null>(null);
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [progress, setProgress] = useState(0);
   const [checkExternal, setCheckExternal] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResponse | null>(null);
+
+  const handleImageSelect = (file: File | null) => {
+    if (!file) return;
+    if (!/\.(png|jpg|jpeg|webp)$/i.test(file.name)) {
+      setError('Unsupported image format. Please choose a PNG, JPG, JPEG, or WEBP file.');
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      setError('Image exceeds the 25 MB upload limit.');
+      return;
+    }
+    setImageFile(file);
+    setImagePreview(URL.createObjectURL(file));
+    setError(null);
+  };
 
   const loadExample = () => {
     setHeadline('URGENT ALERT: RBI banning all 500 rupee notes starting midnight tonight!!');
@@ -31,6 +48,7 @@ export const FakeNewsPage: React.FC = () => {
     e.preventDefault();
     setLoading(true);
     setError(null);
+    setProgress(0);
     try {
       const fd = new FormData();
       if (headline.trim()) fd.append('headline', headline.trim());
@@ -39,7 +57,7 @@ export const FakeNewsPage: React.FC = () => {
       fd.append('check_external', String(checkExternal));
       if (imageFile) fd.append('image', imageFile);
 
-      const res = await api.scanFakeNews(fd);
+      const res = await api.scanFakeNews(fd, setProgress);
       setResult(res);
       await refreshAlerts();
     } catch (err: any) {
@@ -109,17 +127,45 @@ export const FakeNewsPage: React.FC = () => {
           </div>
 
           <div className="flex flex-col justify-between space-y-4">
-            <label className="flex flex-1 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-[#F8FAFC] p-6 text-center hover:border-[#2563EB]">
-              <FileImage className="h-8 w-8 text-[#2563EB] mb-2" />
-              <span className="font-sans text-sm font-semibold text-[#123B70]">
-                {imageFile ? imageFile.name : t('fakeNews.uploadLabel')}
-              </span>
-              <span className="mt-1 font-sans text-xs text-[#64748B]">{t('fakeNews.uploadSub')}</span>
+            <label
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const f = e.dataTransfer.files?.[0];
+                if (f) handleImageSelect(f);
+              }}
+              className="relative flex flex-1 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-[#F8FAFC] p-6 text-center hover:border-[#2563EB]"
+            >
+              {imagePreview ? (
+                <div className="space-y-2">
+                  <img src={imagePreview} alt="Uploaded screenshot preview" className="mx-auto max-h-36 rounded-lg border border-slate-200 object-contain bg-white p-1" />
+                  <span className="block font-sans text-xs font-semibold text-[#123B70]">{imageFile?.name}</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setImageFile(null);
+                      setImagePreview(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-2.5 py-1 font-sans text-[11px] font-semibold text-[#DC2626] hover:bg-red-100"
+                  >
+                    <Trash2 className="h-3 w-3" /> Remove
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <FileImage className="h-8 w-8 text-[#2563EB] mb-2" />
+                  <span className="font-sans text-sm font-semibold text-[#123B70]">
+                    {t('fakeNews.uploadLabel')}
+                  </span>
+                  <span className="mt-1 font-sans text-xs text-[#64748B]">{t('fakeNews.uploadSub')}</span>
+                </>
+              )}
               <input
                 type="file"
                 accept=".png,.jpg,.jpeg,.webp"
                 className="hidden"
-                onChange={(e) => setImageFile(e.target.files?.[0] || null)}
+                onChange={(e) => handleImageSelect(e.target.files?.[0] || null)}
               />
             </label>
 
@@ -134,6 +180,17 @@ export const FakeNewsPage: React.FC = () => {
             </label>
           </div>
         </div>
+
+        {loading && (
+          <div className="space-y-1.5">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+              <div className="h-full bg-[#2563EB] transition-all" style={{ width: `${Math.max(20, progress)}%` }} />
+            </div>
+            <p className="font-sans text-xs text-[#475569]">
+              {progress < 100 ? `Uploading (${progress}%)...` : 'Extracting screenshot text & running NLP + SHAP analysis...'}
+            </p>
+          </div>
+        )}
 
         {error && <div className="rounded-xl border border-red-200 bg-red-50 p-3 font-sans text-xs text-[#DC2626]">{error}</div>}
 
@@ -186,6 +243,13 @@ export const FakeNewsPage: React.FC = () => {
                 </div>
               ))}
             </div>
+
+            {resData.ocr?.text && (
+              <div className="mt-4 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF]/60 p-3.5 text-xs">
+                <div className="font-sans font-bold text-[#123B70]">Extracted OCR Text ({resData.ocr.engine})</div>
+                <p className="mt-1 whitespace-pre-line font-serif text-[#334155]">{resData.ocr.text}</p>
+              </div>
+            )}
 
             {resData.source_context?.matches?.length > 0 && (
               <div className="mt-4 border-t border-slate-200 pt-3">

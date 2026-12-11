@@ -45,6 +45,15 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Ensure unexpected runtime errors stay inside CORSMiddleware so browsers see JSON error details."""
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal server error during {request.url.path}: {type(exc).__name__}"},
+    )
+
+
 @app.middleware("http")
 async def rate_limit_scan_endpoints(request: Request, call_next):
     if request.url.path.startswith("/api/scan"):

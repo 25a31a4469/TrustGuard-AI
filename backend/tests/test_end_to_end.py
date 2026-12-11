@@ -107,6 +107,29 @@ def run_all_tests():
         assert fn["result"]["verdict"] in ("Potentially misleading", "Suspicious")
         print(f"[PASS] /api/scan/fake-news -> {fn['result']['verdict']} ({fn['risk_score']})")
 
+        # 4b. Fake News PNG & JPG Image OCR Upload scans
+        fn_png = _make_test_screenshot_bytes(["BREAKING: RBI banning 500 rupee notes tonight!", "Forward to 10 WhatsApp groups before deleted!"])
+        r_fn_png = client.post(
+            "/api/scan/fake-news",
+            data={"language": "en", "check_external": "false"},
+            files={"image": ("news_claim.png", fn_png, "image/png")},
+            headers=headers,
+        )
+        assert r_fn_png.status_code == 200, r_fn_png.text
+        assert r_fn_png.json()["result"]["ocr"]["success"] is True
+
+        jpg_img = Image.open(io.BytesIO(fn_png)).convert("RGB")
+        jpg_buf = io.BytesIO()
+        jpg_img.save(jpg_buf, format="JPEG", quality=92)
+        r_fn_jpg = client.post(
+            "/api/scan/fake-news",
+            data={"language": "en", "check_external": "false"},
+            files={"image": ("news_claim.jpg", jpg_buf.getvalue(), "image/jpeg")},
+            headers=headers,
+        )
+        assert r_fn_jpg.status_code == 200, r_fn_jpg.text
+        print("[PASS] /api/scan/fake-news PNG + JPG image OCR uploads")
+
         # 5. Deepfake Audio scan
         wav_bytes = _make_test_wav_bytes()
         r = client.post(

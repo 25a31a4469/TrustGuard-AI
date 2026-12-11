@@ -12,14 +12,17 @@ Strictly honest rule:
 """
 
 from typing import Any, Dict, List, Optional
+import importlib.util
 import numpy as np
 
-try:
-    import shap
-    SHAP_AVAILABLE = True
-except Exception:
-    shap = None
-    SHAP_AVAILABLE = False
+SHAP_AVAILABLE = importlib.util.find_spec("shap") is not None
+
+
+def _get_shap():
+    if not SHAP_AVAILABLE:
+        return None
+    import shap  # Lazy import saves ~85 MB RSS on server boot until SHAP is invoked
+    return shap
 
 from app.services.ml_trainer import (
     AUDIO_FEATURE_NAMES,
@@ -82,7 +85,8 @@ def _format_shap_payload(
 
 
 def explain_fake_news_shap(text: str) -> Dict[str, Any]:
-    if not SHAP_AVAILABLE:
+    shap = _get_shap()
+    if shap is None:
         return {"shap_supported": False, "model_name": "Fake News Classifier", "note": "SHAP library not installed."}
     try:
         model_registry.ensure_models_loaded()
@@ -145,7 +149,8 @@ def explain_tabular_model_shap(
     feature_vector: List[float],
 ) -> Dict[str, Any]:
     """Compute exact SHAP explanations for tabular Linear (Phishing) or Tree (Audio, Image, Video) pipelines."""
-    if not SHAP_AVAILABLE:
+    shap = _get_shap()
+    if shap is None:
         return {"shap_supported": False, "model_name": model_key, "note": "SHAP library not installed."}
 
     model_registry.ensure_models_loaded()

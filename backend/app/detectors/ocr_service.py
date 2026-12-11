@@ -1,8 +1,10 @@
 """
 OCR Service for TRUSTGUARD AI.
 
-Primary on Windows: Native Windows.Media.Ocr (WinRT) via PowerShell helper (zero external DLL dependencies).
-Secondary fallback: RapidOCR (ONNXRuntime) if available in the runtime environment.
+Primary on Windows: RapidOCR (if onnxruntime DLLs load) -> Native Windows.Media.Ocr (WinRT).
+Primary on Linux/Render: RapidOCR inside a bounded subprocess with max dimension clamping
+(<= 1280px) so ONNXRuntime memory (~250 MB) is immediately released back to the OS after OCR
+instead of causing 512 MB Free-Tier OOM crashes (`502 Bad Gateway`).
 """
 
 from typing import Any, Dict, List
@@ -34,7 +36,7 @@ function Await($WinRtTask, $ResultType) {
 $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
 $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
 $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$bitmap = Await ([Windows.Graphics.Imaging.SoftwareBitmap]::GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 if ($null -eq $engine) {
     $lang = New-Object Windows.Globalization.Language("en-US")
@@ -44,6 +46,42 @@ $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
 $lines = @($res.Lines | ForEach-Object { $_.Text })
 $stream.Dispose()
 @{ text = $res.Text; lines = $lines } | ConvertTo-Json -Compress
+"""
+
+_RAPID_SUBPROCESS_SCRIPT = r"""
+import json, sys
+from rapidocr_onnxruntime import RapidOCR
+
+img_path = sys.argv[1]
+try:
+    engine = RapidOCR(use_cls=False, max_side_len=1280)
+except TypeError:
+    engine = RapidOCR()
+
+result, _ = engine(img_path)
+lines = []
+texts = []
+confs = []
+if result:
+    for item in result:
+        if len(item) >= 3:
+            box, txt, conf = item[0], str(item[1]).strip(), float(item[2])
+            if txt:
+                texts.append(txt)
+                confs.append(conf)
+                lines.append({
+                    "text": txt,
+                    "confidence": round(conf * 100, 1),
+                    "box": [[int(pt[0]), int(pt[1])] for pt in box] if box else [],
+                })
+avg_conf = round((sum(confs) / len(confs) * 100), 1) if confs else 0.0
+print(json.dumps({
+    "success": True,
+    "text": "\n".join(texts),
+    "lines": lines,
+    "avg_confidence": avg_conf,
+    "engine": "RapidOCR (isolated)",
+}))
 """
 
 _WIN_OCR_SCRIPT_PATH = os.path.join(tempfile.gettempdir(), "trustguard_win_ocr.ps1")
@@ -93,11 +131,14 @@ def _try_windows_ocr(proc_img: np.ndarray) -> Dict[str, Any]:
                 pass
 
 
-def _try_rapid_ocr(proc_img: np.ndarray) -> Dict[str, Any]:
+def _try_rapid_ocr_inprocess(proc_img: np.ndarray) -> Dict[str, Any]:
     global _rapid_engine
     if _rapid_engine is None:
         from rapidocr_onnxruntime import RapidOCR
-        _rapid_engine = RapidOCR()
+        try:
+            _rapid_engine = RapidOCR(use_cls=False, max_side_len=1280)
+        except TypeError:
+            _rapid_engine = RapidOCR()
     result, _ = _rapid_engine(proc_img)
     lines: List[Dict[str, Any]] = []
     texts: List[str] = []
@@ -124,8 +165,42 @@ def _try_rapid_ocr(proc_img: np.ndarray) -> Dict[str, Any]:
     }
 
 
+def _try_rapid_ocr_subprocess(proc_img: np.ndarray) -> Dict[str, Any]:
+    """Run RapidOCR in a short-lived memory-bounded subprocess so OS reclaims ONNX RAM immediately."""
+    tmp_file = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+    try:
+        cv2.imwrite(tmp_path, proc_img)
+        env = os.environ.copy()
+        env.update({
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "MALLOC_ARENA_MAX": "2",
+        })
+        completed = subprocess.run(
+            [sys.executable, "-c", _RAPID_SUBPROCESS_SCRIPT, tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=25,
+            env=env,
+        )
+        if completed.returncode != 0:
+            err_tail = (completed.stderr or "").strip().splitlines()[-1:]
+            raise RuntimeError(f"OCR worker exited ({completed.returncode}) {' '.join(err_tail)}")
+        stdout = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
+        return json.loads(stdout)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def extract_text_from_image_bytes(image_bytes: bytes, filename: str | None = None) -> Dict[str, Any]:
-    """Decode image bytes safely and extract text using available OCR backend."""
+    """Decode image bytes safely, clamp resolution for low-RAM containers, and extract text."""
     try:
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -136,23 +211,34 @@ def extract_text_from_image_bytes(image_bytes: bytes, filename: str | None = Non
                 "lines": [],
                 "line_count": 0,
                 "avg_confidence": 0.0,
-                "error": "Unable to decode image file.",
+                "error": "Unable to decode uploaded image file. Ensure it is a valid PNG, JPG, JPEG, or WEBP image.",
                 "dimensions": None,
             }
 
         height, width = img.shape[:2]
+        max_dim = max(height, width)
         proc = img
-        if max(height, width) < 1000:
-            scale = 2.0 if max(height, width) < 600 else 1.5
+        if max_dim > 1280:
+            scale = 1280.0 / float(max_dim)
+            proc = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        elif max_dim < 640:
+            scale = min(1.5, 960.0 / float(max_dim))
             proc = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
         ocr_out = None
         last_err = None
-        # Try RapidOCR first if onnxruntime DLL loads, otherwise Windows native OCR
-        try:
-            ocr_out = _try_rapid_ocr(proc)
-        except Exception as exc:
-            last_err = str(exc)
+
+        if sys.platform != "win32":
+            # Isolated subprocess protects 512MB Render Linux containers from ONNX RAM retention
+            try:
+                ocr_out = _try_rapid_ocr_subprocess(proc)
+            except Exception as exc:
+                last_err = str(exc)
+        else:
+            try:
+                ocr_out = _try_rapid_ocr_inprocess(proc)
+            except Exception as exc:
+                last_err = str(exc)
 
         if ocr_out is None and sys.platform == "win32":
             try:
@@ -168,15 +254,15 @@ def extract_text_from_image_bytes(image_bytes: bytes, filename: str | None = Non
                 "line_count": 0,
                 "avg_confidence": 0.0,
                 "dimensions": {"width": int(width), "height": int(height)},
-                "error": f"No OCR engine available ({last_err})",
+                "error": f"OCR engine unavailable or memory-limited ({last_err})",
             }
 
         return {
             "success": True,
-            "text": ocr_out["text"],
-            "lines": ocr_out["lines"],
-            "line_count": len(ocr_out["lines"]),
-            "avg_confidence": ocr_out["avg_confidence"],
+            "text": ocr_out.get("text", ""),
+            "lines": ocr_out.get("lines", []),
+            "line_count": len(ocr_out.get("lines", [])),
+            "avg_confidence": ocr_out.get("avg_confidence", 0.0),
             "engine": ocr_out.get("engine", "OCR"),
             "dimensions": {"width": int(width), "height": int(height)},
             "error": None,

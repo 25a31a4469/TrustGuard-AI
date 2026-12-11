@@ -36,6 +36,22 @@ async def _validate_and_read(
     max_bytes: Optional[int] = None,
 ) -> bytes:
     ext = Path(file.filename or "").suffix.lower()
+    if not ext and file.content_type:
+        ct_map = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+            "audio/wav": ".wav",
+            "audio/mpeg": ".mp3",
+            "audio/mp4": ".m4a",
+            "audio/ogg": ".ogg",
+            "audio/webm": ".webm",
+            "video/mp4": ".mp4",
+            "video/quicktime": ".mov",
+            "video/webm": ".webm",
+        }
+        ext = ct_map.get(file.content_type.lower().split(";")[0].strip(), "")
     if ext not in allowed_exts:
         raise HTTPException(
             status_code=400,
@@ -154,12 +170,18 @@ async def scan_fake_news(
 
     if image and image.filename:
         img_bytes = await _validate_and_read(image, settings.ALLOWED_IMAGE_EXTENSIONS, "image")
-        ocr_info = extract_text_from_image_bytes(img_bytes)
+        ocr_info = extract_text_from_image_bytes(img_bytes, filename=image.filename)
         input_types.append("image")
         if ocr_info.get("text"):
             combined_text = f"{combined_text}\n{ocr_info['text']}".strip()
 
     if not combined_text and not (headline and headline.strip()):
+        if ocr_info is not None:
+            detail_msg = ocr_info.get("error") or (
+                f"No readable news text was extracted from '{image.filename}'. "
+                "Please upload a clearer screenshot containing readable text or paste the headline manually."
+            )
+            raise HTTPException(status_code=400, detail=detail_msg)
         raise HTTPException(status_code=400, detail="Provide a news headline/text or upload a news screenshot.")
 
     res = analyze_fake_news(combined_text or (headline or ""), headline=headline, check_external=check_external)

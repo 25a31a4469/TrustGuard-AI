@@ -48,6 +48,7 @@ export function uploadWithProgress<T>(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${API_BASE}${path}`);
+    xhr.timeout = 95000;
     const token = getStoredToken();
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
@@ -73,7 +74,10 @@ export function uploadWithProgress<T>(
         }
       }
     };
-    xhr.onerror = () => reject(new Error('Network error while contacting backend server.'));
+    xhr.ontimeout = () =>
+      reject(new Error('Backend request timed out while processing upload (Render free tier may be waking up). Please try again.'));
+    xhr.onerror = () =>
+      reject(new Error('Network error while contacting backend server. Please verify the backend service is awake and CORS is configured.'));
     xhr.send(formData);
   });
 }
