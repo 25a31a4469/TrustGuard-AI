@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import cv2
 import numpy as np
@@ -123,7 +124,7 @@ def _try_rapid_ocr(proc_img: np.ndarray) -> Dict[str, Any]:
     }
 
 
-def extract_text_from_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
+def extract_text_from_image_bytes(image_bytes: bytes, filename: str | None = None) -> Dict[str, Any]:
     """Decode image bytes safely and extract text using available OCR backend."""
     try:
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
@@ -153,7 +154,7 @@ def extract_text_from_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
         except Exception as exc:
             last_err = str(exc)
 
-        if ocr_out is None:
+        if ocr_out is None and sys.platform == "win32":
             try:
                 ocr_out = _try_windows_ocr(proc)
             except Exception as exc2:

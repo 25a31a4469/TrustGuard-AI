@@ -137,17 +137,21 @@ def system_health_monitor(db: Session = Depends(get_db)):
             return ("degraded", f"OSM tile probe returned HTTP {r.status_code}; offline GeoJSON state map remains operational.")
     services.append(_probe("Map Tile & GeoJSON Service", _check_map))
 
-    # 9. Frontend Portal Check (local dev or built dist)
+    # 9. Frontend Portal Check (configured FRONTEND_URL or local dev)
     def _check_frontend():
-        with httpx.Client(trust_env=False, timeout=1.5) as client:
-            for origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
+        targets = []
+        if settings.FRONTEND_URL:
+            targets.extend([u.strip().rstrip("/") for u in settings.FRONTEND_URL.split(",") if u.strip()])
+        targets.extend(["http://localhost:5173", "http://127.0.0.1:5173"])
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            for origin in targets:
                 try:
                     r = client.get(origin)
                     if r.status_code == 200:
                         return ("operational", f"Frontend SPA serving live on {origin}.")
                 except Exception:
                     continue
-        return ("degraded", "Vite dev server probe did not respond on port 5173 (check frontend build/dist).")
+        return ("degraded", "Frontend probe did not respond locally (expected on split backend hosting without FRONTEND_URL set).")
     services.append(_probe("Frontend Web Portal", _check_frontend))
 
     statuses = {s["status"] for s in services}
@@ -181,7 +185,7 @@ def admin_system_diagnostics(
             "rate_limit_per_min": settings.RATE_LIMIT_PER_MINUTE,
             "max_upload_mb": settings.MAX_UPLOAD_BYTES // (1024 * 1024),
             "max_video_mb": settings.MAX_VIDEO_BYTES // (1024 * 1024),
-            "cors_origins_count": len(settings.CORS_ORIGINS),
+            "cors_origins_count": len(settings.cors_origins_list),
         },
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }

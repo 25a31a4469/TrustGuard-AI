@@ -32,7 +32,7 @@ import { SystemHealthPage } from './pages/SystemHealthPage';
 export function App() {
   return (
     <AppProvider>
-      <BrowserRouter>
+      <BrowserRouter basename={import.meta.env.BASE_URL}>
         <Routes>
           {/* Standalone SaaS Public & Auth Pages */}
           <Route path="/" element={<LandingPage />} />

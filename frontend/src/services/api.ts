@@ -1,6 +1,11 @@
 import { DashboardStats, RegionStatItem, ScanResponse, ThreatAlert, ThreatReportItem, UserProfile } from '../types';
 
-const API_BASE = '/api';
+const RAW_API_URL = (import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+const API_BASE = RAW_API_URL
+  ? (RAW_API_URL.endsWith('/api') ? RAW_API_URL : `${RAW_API_URL}/api`)
+  : '/api';
 
 export function getStoredToken(): string | null {
   return localStorage.getItem('trustguard_token');
