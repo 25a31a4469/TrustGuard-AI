@@ -10,6 +10,10 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: OMP_NUM_THREADS
+        value: "1"
       - key: TRUSTGUARD_SECRET_KEY
         generateValue: true
       - key: FRONTEND_URL

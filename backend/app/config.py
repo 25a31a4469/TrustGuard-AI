@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     ML_MODELS_DIR: Path = BASE_DIR / "ml_models"
 
     ALLOWED_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".webp")
+    ALLOWED_DOCUMENT_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".webp", ".pdf")
     ALLOWED_AUDIO_EXTENSIONS: tuple[str, ...] = (".wav", ".mp3", ".m4a", ".ogg", ".webm")
     ALLOWED_VIDEO_EXTENSIONS: tuple[str, ...] = (".mp4", ".mov", ".webm")
 

@@ -42,6 +42,7 @@ async def _validate_and_read(
             "image/jpeg": ".jpg",
             "image/jpg": ".jpg",
             "image/webp": ".webp",
+            "application/pdf": ".pdf",
             "audio/wav": ".wav",
             "audio/mpeg": ".mp3",
             "audio/mp4": ".m4a",
@@ -169,9 +170,9 @@ async def scan_fake_news(
         input_types.append("text")
 
     if image and image.filename:
-        img_bytes = await _validate_and_read(image, settings.ALLOWED_IMAGE_EXTENSIONS, "image")
+        img_bytes = await _validate_and_read(image, settings.ALLOWED_DOCUMENT_EXTENSIONS, "document")
         ocr_info = extract_text_from_image_bytes(img_bytes, filename=image.filename)
-        input_types.append("image")
+        input_types.append("document" if image.filename.lower().endswith(".pdf") else "image")
         if ocr_info.get("text"):
             combined_text = f"{combined_text}\n{ocr_info['text']}".strip()
 
@@ -440,7 +441,7 @@ async def scan_document(
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_user),
 ):
-    img_bytes = await _validate_and_read(image, settings.ALLOWED_IMAGE_EXTENSIONS, "image")
+    img_bytes = await _validate_and_read(image, settings.ALLOWED_DOCUMENT_EXTENSIONS, "document")
     res = analyze_document_image(img_bytes, filename=image.filename or "document.png", doc_type=doc_type)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Document forensic verification failed."))

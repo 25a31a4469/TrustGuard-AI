@@ -26,7 +26,24 @@ async function requestJson<T>(path: string, options: RequestInit = {}): Promise<
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 75000);
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+      signal: options.signal ?? controller.signal,
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out while waiting for the backend server (Render free tier may be waking up). Please try again.');
+    }
+    throw new Error('Network error while contacting backend server. Please verify the backend service is awake and CORS is configured.');
+  } finally {
+    window.clearTimeout(timer);
+  }
+
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
     try {

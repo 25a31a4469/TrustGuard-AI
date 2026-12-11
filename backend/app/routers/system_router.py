@@ -9,6 +9,7 @@ Endpoints:
 
 from datetime import datetime, timezone
 import os
+import sys
 import tempfile
 import time
 from typing import Any, Dict, List
@@ -113,10 +114,17 @@ def system_health_monitor(db: Session = Depends(get_db)):
     # 6. Speech & OCR Pipeline
     def _check_speech_ocr():
         import importlib.util
-        has_ocr = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+        has_ort = False
+        try:
+            import onnxruntime  # noqa: F401
+            has_ort = True
+        except Exception:
+            has_ort = False
+        has_ocr = (importlib.util.find_spec("rapidocr_onnxruntime") is not None and has_ort) or sys.platform == "win32"
         has_sr = importlib.util.find_spec("speech_recognition") is not None
         st = "operational" if (has_ocr and has_sr) else ("degraded" if (has_ocr or has_sr) else "unavailable")
-        return (st, f"OCR={'RapidOCR' if has_ocr else 'fallback'}, SpeechRecognition={'ready' if has_sr else 'missing'}.")
+        ocr_label = "RapidOCR (ONNXRuntime)" if has_ort else ("Windows.Media.Ocr" if sys.platform == "win32" else "missing")
+        return (st, f"OCR={ocr_label}, SpeechRecognition={'ready' if has_sr else 'missing'}.")
     services.append(_probe("Speech & OCR Engines", _check_speech_ocr))
 
     # 7. External Fact-Check / Threat-Intel API

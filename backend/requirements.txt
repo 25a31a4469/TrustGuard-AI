@@ -17,8 +17,11 @@ soundfile>=0.12.1
 av>=13.0.0
 pillow>=10.4.0
 opencv-python-headless>=4.10.0
+msvc-runtime>=14.40; platform_system == "Windows"
 onnxruntime>=1.19.0
 rapidocr-onnxruntime>=1.4.0
+pypdf>=5.0.0
+pypdfium2>=4.30.0
 qrcode>=8.0
 SpeechRecognition>=3.11.0
 reportlab>=4.2.5

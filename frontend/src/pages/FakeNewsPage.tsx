@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ExternalLink, FileImage, Loader2, Newspaper, SearchCheck, Trash2 } from 'lucide-react';
+import { ExternalLink, FileImage, FileText, Loader2, Newspaper, SearchCheck, Trash2 } from 'lucide-react';
 import { api } from '../services/api';
 import { useApp } from '../context/AppContext';
 import { ScanResponse } from '../types';
@@ -24,16 +24,16 @@ export const FakeNewsPage: React.FC = () => {
 
   const handleImageSelect = (file: File | null) => {
     if (!file) return;
-    if (!/\.(png|jpg|jpeg|webp)$/i.test(file.name)) {
-      setError('Unsupported image format. Please choose a PNG, JPG, JPEG, or WEBP file.');
+    if (!/\.(png|jpg|jpeg|webp|pdf)$/i.test(file.name)) {
+      setError('Unsupported document format. Please choose PNG, JPG, JPEG, WEBP, or PDF.');
       return;
     }
     if (file.size > 25 * 1024 * 1024) {
-      setError('Image exceeds the 25 MB upload limit.');
+      setError('File exceeds the 25 MB upload limit.');
       return;
     }
     setImageFile(file);
-    setImagePreview(URL.createObjectURL(file));
+    setImagePreview(file.name.toLowerCase().endsWith('.pdf') ? null : URL.createObjectURL(file));
     setError(null);
   };
 
@@ -152,18 +152,34 @@ export const FakeNewsPage: React.FC = () => {
                     <Trash2 className="h-3 w-3" /> Remove
                   </button>
                 </div>
+              ) : imageFile?.name.toLowerCase().endsWith('.pdf') ? (
+                <div className="space-y-2">
+                  <FileText className="mx-auto h-8 w-8 text-[#2563EB]" />
+                  <span className="block font-sans text-xs font-semibold text-[#123B70]">{imageFile.name} (PDF)</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setImageFile(null);
+                      setImagePreview(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-2.5 py-1 font-sans text-[11px] font-semibold text-[#DC2626] hover:bg-red-100"
+                  >
+                    <Trash2 className="h-3 w-3" /> Remove
+                  </button>
+                </div>
               ) : (
                 <>
                   <FileImage className="h-8 w-8 text-[#2563EB] mb-2" />
                   <span className="font-sans text-sm font-semibold text-[#123B70]">
                     {t('fakeNews.uploadLabel')}
                   </span>
-                  <span className="mt-1 font-sans text-xs text-[#64748B]">{t('fakeNews.uploadSub')}</span>
+                  <span className="mt-1 font-sans text-xs text-[#64748B]">PNG, JPG, JPEG, WEBP, or PDF</span>
                 </>
               )}
               <input
                 type="file"
-                accept=".png,.jpg,.jpeg,.webp"
+                accept=".png,.jpg,.jpeg,.webp,.pdf"
                 className="hidden"
                 onChange={(e) => handleImageSelect(e.target.files?.[0] || null)}
               />

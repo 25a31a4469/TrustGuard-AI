@@ -1,25 +1,46 @@
 """
-OCR Service for TRUSTGUARD AI.
+OCR Service for TRUSTGUARD AI (Images + Scanned & Digital PDFs).
 
-Primary on Windows: RapidOCR (if onnxruntime DLLs load) -> Native Windows.Media.Ocr (WinRT).
-Primary on Linux/Render: RapidOCR inside a bounded subprocess with max dimension clamping
-(<= 1280px) so ONNXRuntime memory (~250 MB) is immediately released back to the OS after OCR
-instead of causing 512 MB Free-Tier OOM crashes (`502 Bad Gateway`).
+Architecture:
+1. Windows DLL Safety: Ensures msvc-runtime DLLs (`msvcp140.dll`, `vcruntime140_1.dll`) inside
+   the Python virtualenv are registered before importing ONNX Runtime / RapidOCR.
+2. Primary Engine: RapidOCR (`onnxruntime`).
+   - On Linux/Render (512MB tier): Runs inside a bounded subprocess with <=1280px downscaling
+     so ONNX heap is immediately freed back to the OS.
+   - On Windows: Runs RapidOCR cleanly in-process once DLLs are registered.
+3. Reliable Windows Fallback (`Windows.Media.Ocr`):
+   - Emits Base64-encoded UTF-8 JSON from PowerShell so console line wrapping and raw control
+     characters never corrupt JSON parsing ("Invalid control character at line 1...").
+   - Includes a defensive JSON sanitizer fallback if malformed text output is encountered.
+4. PDF Extraction (`pypdf` + `pypdfium2`):
+   - Extracts selectable text from digital PDFs via `pypdf` and renders scanned PDF pages cleanly
+     via `pypdfium2` to pass through RapidOCR / WinOCR.
 """
 
 from typing import Any, Dict, List
+import base64
+import io
 import json
+import logging
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import cv2
 import numpy as np
 
+from app import _register_windows_runtime_dlls
+
+
+logger = logging.getLogger("trustguard.ocr")
+
 
 _WIN_OCR_SCRIPT = r"""
 param([string]$ImagePath)
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime]
@@ -36,29 +57,52 @@ function Await($WinRtTask, $ResultType) {
 $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
 $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
 $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ([Windows.Graphics.Imaging.SoftwareBitmap]::GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 if ($null -eq $engine) {
     $lang = New-Object Windows.Globalization.Language("en-US")
     $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
 }
 $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$lines = @($res.Lines | ForEach-Object { $_.Text })
+$lines = @($res.Lines | ForEach-Object { [string]$_.Text })
 $stream.Dispose()
-@{ text = $res.Text; lines = $lines } | ConvertTo-Json -Compress
+$payload = @{ text = [string]$res.Text; lines = $lines } | ConvertTo-Json -Depth 4 -Compress
+$bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+Write-Output ("TG_B64:" + [Convert]::ToBase64String($bytes))
 """
 
 _RAPID_SUBPROCESS_SCRIPT = r"""
-import json, sys
+import json, os, sys
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+if sys.platform == "win32":
+    try:
+        from app import _register_windows_runtime_dlls
+        _register_windows_runtime_dlls()
+    except Exception:
+        pass
 from rapidocr_onnxruntime import RapidOCR
 
 img_path = sys.argv[1]
 try:
-    engine = RapidOCR(use_cls=False, max_side_len=1280)
+    engine = RapidOCR(
+        use_cls=False,
+        max_side_len=736,
+        det_limit_side_len=736,
+        det_limit_type="max",
+        rec_batch_num=1,
+        intra_op_num_threads=1,
+        inter_op_num_threads=1,
+    )
 except TypeError:
     engine = RapidOCR()
 
-result, _ = engine(img_path)
+try:
+    result, _ = engine(img_path, use_cls=False)
+except TypeError:
+    result, _ = engine(img_path)
 lines = []
 texts = []
 confs = []
@@ -84,15 +128,44 @@ print(json.dumps({
 }))
 """
 
-_WIN_OCR_SCRIPT_PATH = os.path.join(tempfile.gettempdir(), "trustguard_win_ocr.ps1")
+_WIN_OCR_SCRIPT_PATH = os.path.join(tempfile.gettempdir(), "trustguard_win_ocr_v2.ps1")
 _rapid_engine = None
 
 
 def _ensure_ps_script() -> str:
-    if not os.path.exists(_WIN_OCR_SCRIPT_PATH):
-        with open(_WIN_OCR_SCRIPT_PATH, "w", encoding="utf-8") as f:
-            f.write(_WIN_OCR_SCRIPT)
+    with open(_WIN_OCR_SCRIPT_PATH, "w", encoding="utf-8") as f:
+        f.write(_WIN_OCR_SCRIPT)
     return _WIN_OCR_SCRIPT_PATH
+
+
+def parse_win_ocr_response(raw_out: str) -> Dict[str, Any]:
+    """
+    Safely parse WinOCR PowerShell output:
+    1. Handles Base64-encoded UTF-8 JSON (`TG_B64:...`).
+    2. Safely sanitizes raw control characters (`\\x00-\\x1f`) and malformed JSON quotes/newlines.
+    """
+    raw = (raw_out or "").strip()
+    if not raw:
+        return {"text": "", "lines": []}
+
+    json_str = raw
+    if "TG_B64:" in raw:
+        b64_part = raw.split("TG_B64:", 1)[1].strip()
+        # Strip any PowerShell line-wrapping whitespace inside Base64 stream
+        b64_clean = re.sub(r"\s+", "", b64_part)
+        json_str = base64.b64decode(b64_clean).decode("utf-8", errors="replace")
+
+    try:
+        parsed = json.loads(json_str, strict=False)
+    except json.JSONDecodeError:
+        # Sanitize unescaped ASCII control characters (0x00..0x1F) inside malformed JSON strings
+        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", json_str)
+        cleaned = cleaned.replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+        parsed = json.loads(cleaned, strict=False)
+
+    if not isinstance(parsed, dict):
+        raise ValueError("WinOCR response is not a JSON object.")
+    return parsed
 
 
 def _try_windows_ocr(proc_img: np.ndarray) -> Dict[str, Any]:
@@ -102,20 +175,18 @@ def _try_windows_ocr(proc_img: np.ndarray) -> Dict[str, Any]:
     try:
         cv2.imwrite(tmp_path, proc_img)
         ps_path = _ensure_ps_script()
-        out = subprocess.check_output(
+        raw_bytes = subprocess.check_output(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path, "-ImagePath", tmp_path],
-            text=True,
             timeout=15,
             stderr=subprocess.STDOUT,
-        ).strip()
-        if not out:
-            return {"success": True, "text": "", "lines": [], "avg_confidence": 0.0}
-        parsed = json.loads(out)
+        )
+        out = raw_bytes.decode("utf-8", errors="replace").strip()
+        parsed = parse_win_ocr_response(out)
         raw_lines = parsed.get("lines") or []
         if isinstance(raw_lines, str):
             raw_lines = [raw_lines]
-        lines = [{"text": ln.strip(), "confidence": 88.0, "box": []} for ln in raw_lines if str(ln).strip()]
-        text = "\n".join(l["text"] for l in lines) if lines else (parsed.get("text") or "").strip()
+        lines = [{"text": str(ln).strip(), "confidence": 88.0, "box": []} for ln in raw_lines if str(ln).strip()]
+        text = "\n".join(l["text"] for l in lines) if lines else str(parsed.get("text") or "").strip()
         return {
             "success": True,
             "text": text,
@@ -133,6 +204,7 @@ def _try_windows_ocr(proc_img: np.ndarray) -> Dict[str, Any]:
 
 def _try_rapid_ocr_inprocess(proc_img: np.ndarray) -> Dict[str, Any]:
     global _rapid_engine
+    _register_windows_runtime_dlls()
     if _rapid_engine is None:
         from rapidocr_onnxruntime import RapidOCR
         try:
@@ -161,7 +233,7 @@ def _try_rapid_ocr_inprocess(proc_img: np.ndarray) -> Dict[str, Any]:
         "text": "\n".join(texts),
         "lines": lines,
         "avg_confidence": round(avg_conf, 1),
-        "engine": "RapidOCR",
+        "engine": "RapidOCR (ONNX Runtime)",
     }
 
 
@@ -199,75 +271,87 @@ def _try_rapid_ocr_subprocess(proc_img: np.ndarray) -> Dict[str, Any]:
                 pass
 
 
+def _ocr_bgr_array(img: np.ndarray) -> Dict[str, Any]:
+    height, width = img.shape[:2]
+    max_dim = max(height, width)
+    max_cap = 960.0 if sys.platform != "win32" else 1280.0
+    proc = img
+    if max_dim > max_cap:
+        scale = max_cap / float(max_dim)
+        proc = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    elif max_dim < 480:
+        scale = min(1.5, 640.0 / float(max_dim))
+        proc = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+
+    ocr_out = None
+    errors: List[str] = []
+
+    if sys.platform != "win32":
+        try:
+            ocr_out = _try_rapid_ocr_subprocess(proc)
+        except Exception as exc:
+            logger.warning("RapidOCR subprocess failed: %s", exc)
+            errors.append(f"RapidOCR: {exc}")
+    else:
+        try:
+            ocr_out = _try_rapid_ocr_inprocess(proc)
+        except Exception as exc:
+            logger.warning("RapidOCR Windows failed (%s), falling back to Windows.Media.Ocr", exc)
+            errors.append(f"RapidOCR: {exc}")
+
+    if ocr_out is None and sys.platform == "win32":
+        try:
+            ocr_out = _try_windows_ocr(proc)
+        except Exception as exc2:
+            logger.error("WinOCR fallback failed: %s", exc2)
+            errors.append(f"WinOCR: {exc2}")
+
+    if ocr_out is None:
+        return {
+            "success": False,
+            "text": "",
+            "lines": [],
+            "line_count": 0,
+            "avg_confidence": 0.0,
+            "dimensions": {"width": int(width), "height": int(height)},
+            "error": f"No OCR engine succeeded ({'; '.join(errors)})",
+        }
+
+    return {
+        "success": True,
+        "text": ocr_out.get("text", ""),
+        "lines": ocr_out.get("lines", []),
+        "line_count": len(ocr_out.get("lines", [])),
+        "avg_confidence": ocr_out.get("avg_confidence", 0.0),
+        "engine": ocr_out.get("engine", "OCR"),
+        "dimensions": {"width": int(width), "height": int(height)},
+        "error": None,
+    }
+
+
 def extract_text_from_image_bytes(image_bytes: bytes, filename: str | None = None) -> Dict[str, Any]:
-    """Decode image bytes safely, clamp resolution for low-RAM containers, and extract text."""
+    """Extract text from image bytes (.png, .jpg, .jpeg, .webp) OR .pdf files."""
+    if filename and filename.lower().endswith(".pdf"):
+        return extract_text_from_pdf_bytes(image_bytes, filename=filename)
     try:
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
+            # Check if bytes start with PDF magic header even if filename lacked .pdf suffix
+            if image_bytes[:5] == b"%PDF-":
+                return extract_text_from_pdf_bytes(image_bytes, filename=filename or "document.pdf")
             return {
                 "success": False,
                 "text": "",
                 "lines": [],
                 "line_count": 0,
                 "avg_confidence": 0.0,
-                "error": "Unable to decode uploaded image file. Ensure it is a valid PNG, JPG, JPEG, or WEBP image.",
+                "error": "Unable to decode uploaded image file. Ensure it is a valid PNG, JPG, JPEG, or WEBP file.",
                 "dimensions": None,
             }
-
-        height, width = img.shape[:2]
-        max_dim = max(height, width)
-        proc = img
-        if max_dim > 1280:
-            scale = 1280.0 / float(max_dim)
-            proc = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        elif max_dim < 640:
-            scale = min(1.5, 960.0 / float(max_dim))
-            proc = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-
-        ocr_out = None
-        last_err = None
-
-        if sys.platform != "win32":
-            # Isolated subprocess protects 512MB Render Linux containers from ONNX RAM retention
-            try:
-                ocr_out = _try_rapid_ocr_subprocess(proc)
-            except Exception as exc:
-                last_err = str(exc)
-        else:
-            try:
-                ocr_out = _try_rapid_ocr_inprocess(proc)
-            except Exception as exc:
-                last_err = str(exc)
-
-        if ocr_out is None and sys.platform == "win32":
-            try:
-                ocr_out = _try_windows_ocr(proc)
-            except Exception as exc2:
-                last_err = f"{last_err}; WinOCR: {exc2}"
-
-        if ocr_out is None:
-            return {
-                "success": False,
-                "text": "",
-                "lines": [],
-                "line_count": 0,
-                "avg_confidence": 0.0,
-                "dimensions": {"width": int(width), "height": int(height)},
-                "error": f"OCR engine unavailable or memory-limited ({last_err})",
-            }
-
-        return {
-            "success": True,
-            "text": ocr_out.get("text", ""),
-            "lines": ocr_out.get("lines", []),
-            "line_count": len(ocr_out.get("lines", [])),
-            "avg_confidence": ocr_out.get("avg_confidence", 0.0),
-            "engine": ocr_out.get("engine", "OCR"),
-            "dimensions": {"width": int(width), "height": int(height)},
-            "error": None,
-        }
+        return _ocr_bgr_array(img)
     except Exception as exc:
+        logger.exception("Image OCR failed cleanly")
         return {
             "success": False,
             "text": "",
@@ -277,3 +361,114 @@ def extract_text_from_image_bytes(image_bytes: bytes, filename: str | None = Non
             "dimensions": None,
             "error": f"OCR processing error: {str(exc)}",
         }
+
+
+def extract_text_from_pdf_bytes(pdf_bytes: bytes, filename: str = "document.pdf") -> Dict[str, Any]:
+    """
+    Extract text from digital or scanned PDF documents cleanly:
+    1. Try `pypdf` for fast digital text extraction (up to 8 pages).
+    2. If scanned/image-only PDF yields sparse text, render up to 4 pages via `pypdfium2`
+       and run RapidOCR / WinOCR on rendered pages.
+    """
+    text_parts: List[str] = []
+    page_count = 0
+    engine_used = "pypdf"
+
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if reader.is_encrypted:
+            return {
+                "success": False,
+                "text": "",
+                "lines": [],
+                "line_count": 0,
+                "avg_confidence": 0.0,
+                "error": "Uploaded PDF is password-encrypted. Provide an unlocked PDF or screenshot.",
+                "dimensions": None,
+            }
+        page_count = len(reader.pages)
+        for page in reader.pages[:8]:
+            pg_txt = (page.extract_text() or "").strip()
+            if pg_txt:
+                text_parts.append(pg_txt)
+    except Exception as exc:
+        logger.warning("pypdf extraction failed for %s: %s", filename, exc)
+
+    digital_text = "\n\n".join(text_parts).strip()
+    if len(digital_text) >= 25:
+        lines_list = [{"text": ln.strip(), "confidence": 99.0, "box": []} for ln in digital_text.splitlines() if ln.strip()]
+        return {
+            "success": True,
+            "text": digital_text,
+            "lines": lines_list,
+            "line_count": len(lines_list),
+            "avg_confidence": 99.0,
+            "engine": f"pypdf (digital PDF, {page_count} page(s))",
+            "page_count": page_count,
+            "dimensions": None,
+            "error": None,
+        }
+
+    # Scanned / image-based PDF fallback via pypdfium2 -> OCR
+    ocr_texts: List[str] = []
+    ocr_lines: List[Dict[str, Any]] = []
+    confs: List[float] = []
+    try:
+        import pypdfium2 as pdfium
+        pdf_doc = pdfium.PdfDocument(pdf_bytes)
+        page_count = len(pdf_doc)
+        for page_idx in range(min(4, page_count)):
+            page = pdf_doc[page_idx]
+            bitmap = page.render(scale=1.5)
+            pil_img = bitmap.to_pil().convert("RGB")
+            bgr_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+            res = _ocr_bgr_array(bgr_img)
+            if res.get("success") and res.get("text"):
+                ocr_texts.append(res["text"])
+                ocr_lines.extend(res.get("lines", []))
+                confs.append(float(res.get("avg_confidence", 0.0)))
+                engine_used = f"pypdfium2 + {res.get('engine', 'OCR')}"
+        pdf_doc.close()
+    except Exception as exc:
+        logger.error("Scanned PDF OCR failed for %s: %s", filename, exc)
+        if not digital_text:
+            return {
+                "success": False,
+                "text": "",
+                "lines": [],
+                "line_count": 0,
+                "avg_confidence": 0.0,
+                "error": f"Unable to read PDF document ({exc}).",
+                "dimensions": None,
+            }
+
+    combined = "\n\n".join([p for p in [digital_text, *ocr_texts] if p]).strip()
+    if not combined:
+        return {
+            "success": True,
+            "text": "",
+            "lines": [],
+            "line_count": 0,
+            "avg_confidence": 0.0,
+            "engine": engine_used,
+            "page_count": page_count,
+            "dimensions": None,
+            "error": None,
+        }
+
+    avg_c = round(sum(confs) / len(confs), 1) if confs else 90.0
+    if not ocr_lines:
+        ocr_lines = [{"text": ln.strip(), "confidence": avg_c, "box": []} for ln in combined.splitlines() if ln.strip()]
+
+    return {
+        "success": True,
+        "text": combined,
+        "lines": ocr_lines,
+        "line_count": len(ocr_lines),
+        "avg_confidence": avg_c,
+        "engine": engine_used,
+        "page_count": page_count,
+        "dimensions": None,
+        "error": None,
+    }

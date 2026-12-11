@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -91,7 +91,20 @@ export const AppShell: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
+  const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const navigate = useNavigate();
+
+  const checkBackend = () => {
+    setBackendStatus('checking');
+    api
+      .health()
+      .then(() => setBackendStatus('online'))
+      .catch(() => setBackendStatus('offline'));
+  };
+
+  useEffect(() => {
+    checkBackend();
+  }, []);
 
   const handleMarkAllRead = async () => {
     try {
@@ -265,6 +278,37 @@ export const AppShell: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2.5">
+            {/* Live Backend Connectivity Pill */}
+            <button
+              type="button"
+              onClick={checkBackend}
+              title="Click to re-check backend API connection"
+              className={`hidden md:inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 font-sans text-[11px] font-semibold transition ${
+                backendStatus === 'online'
+                  ? 'border-green-200 bg-green-50 text-[#16A34A]'
+                  : backendStatus === 'offline'
+                  ? 'border-red-200 bg-red-50 text-[#DC2626]'
+                  : 'border-amber-200 bg-amber-50 text-[#D97706]'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  backendStatus === 'online'
+                    ? 'bg-[#16A34A]'
+                    : backendStatus === 'offline'
+                    ? 'bg-[#DC2626]'
+                    : 'bg-[#D97706] animate-pulse'
+                }`}
+              />
+              <span>
+                {backendStatus === 'online'
+                  ? 'API Connected'
+                  : backendStatus === 'offline'
+                  ? 'Backend Unreachable (Retry)'
+                  : 'Waking Backend...'}
+              </span>
+            </button>
+
             {/* Native-Script Language Selector */}
             <div className="flex items-center gap-1.5 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-1.5 transition hover:border-[#2563EB]">
               <Globe className="h-3.5 w-3.5 text-[#2563EB] shrink-0" />

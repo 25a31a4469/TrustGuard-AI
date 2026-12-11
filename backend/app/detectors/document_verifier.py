@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 from PIL import Image, ExifTags
 
-from app.detectors.ocr_service import extract_text_from_image_bytes
+from app.detectors.ocr_service import extract_text_from_image_bytes, extract_text_from_pdf_bytes
 
 
 EDITING_SOFTWARE_SIGNATURES = [
@@ -227,13 +227,49 @@ def _check_payment_and_doc_consistency(ocr_text: str, doc_type: str) -> Dict[str
     }
 
 
-def analyze_document_image(image_bytes: bytes, filename: str = "document.png", doc_type: str = "auto") -> Dict[str, Any]:
-    ocr_res = extract_text_from_image_bytes(image_bytes)
-    if not ocr_res.get("success") and ocr_res.get("error"):
-        return {"success": False, "error": ocr_res["error"]}
+def _inspect_pdf_metadata(pdf_bytes: bytes) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {
+        "format": "PDF",
+        "mode": "document",
+        "size": None,
+        "software_tags": [],
+        "exif_fields_count": 0,
+        "raw_highlights": {},
+        "editing_tool_detected": False,
+    }
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        raw_meta = reader.metadata or {}
+        highlights = {str(k).lstrip("/"): str(v)[:200] for k, v in raw_meta.items() if v}
+        meta["raw_highlights"] = highlights
+        meta["exif_fields_count"] = len(highlights)
+        meta["pages"] = len(reader.pages)
+        blob = " ".join(f"{k}:{v}" for k, v in highlights.items()).lower()
+        pdf_tools = [*EDITING_SOFTWARE_SIGNATURES, "ilovepdf", "sejda", "smallpdf", "foxit", "pdfescape"]
+        found = [t for t in pdf_tools if t in blob]
+        meta["software_tags"] = found
+        meta["editing_tool_detected"] = len(found) > 0
+    except Exception as exc:
+        meta["error"] = str(exc)
+    return meta
 
-    metadata = _inspect_metadata(image_bytes)
-    ela = _compute_ela_and_block_anomalies(image_bytes)
+
+def analyze_document_image(image_bytes: bytes, filename: str = "document.png", doc_type: str = "auto") -> Dict[str, Any]:
+    is_pdf = filename.lower().endswith(".pdf") or image_bytes[:5] == b"%PDF-"
+    if is_pdf:
+        ocr_res = extract_text_from_pdf_bytes(image_bytes, filename=filename)
+        if not ocr_res.get("success") and ocr_res.get("error"):
+            return {"success": False, "error": ocr_res["error"]}
+        metadata = _inspect_pdf_metadata(image_bytes)
+        ela = {"ela_mean": 0.0, "ela_max": 0.0, "ela_hotspot_ratio": 0.0, "sharpness_cv": 0.0, "anomalous_regions": []}
+    else:
+        ocr_res = extract_text_from_image_bytes(image_bytes, filename=filename)
+        if not ocr_res.get("success") and ocr_res.get("error"):
+            return {"success": False, "error": ocr_res["error"]}
+        metadata = _inspect_metadata(image_bytes)
+        ela = _compute_ela_and_block_anomalies(image_bytes)
+
     consistency = _check_payment_and_doc_consistency(ocr_res.get("text", ""), doc_type)
 
     indicators: List[Dict[str, Any]] = []
@@ -288,6 +324,7 @@ def analyze_document_image(image_bytes: bytes, filename: str = "document.png", d
 
     confidence = min(88.0, 46.0 + (16.0 if ocr_res.get("text") else 0.0) + (12.0 if metadata.get("exif_fields_count", 0) > 0 else 4.0) + (10.0 if indicators else 4.0))
 
+    forensic_detail = "PDF structure, " if is_pdf else f"JPEG ELA (mean residual {ela.get('ela_mean', 0)}), "
     return {
         "success": True,
         "filename": filename,
@@ -299,14 +336,15 @@ def analyze_document_image(image_bytes: bytes, filename: str = "document.png", d
             "text": ocr_res.get("text", ""),
             "line_count": ocr_res.get("line_count", 0),
             "avg_confidence": ocr_res.get("avg_confidence", 0.0),
+            "engine": ocr_res.get("engine", "OCR"),
         },
         "metadata": metadata,
         "forensics_ela": ela,
         "extracted_fields": consistency["extracted_fields"],
         "indicators": indicators,
         "explanation": (
-            f"Inspected '{filename}' via RapidOCR ({ocr_res.get('line_count', 0)} lines), EXIF/file metadata, "
-            f"JPEG Error Level Analysis (mean residual {ela.get('ela_mean', 0)}), and receipt/document field rules. "
+            f"Inspected '{filename}' via {ocr_res.get('engine', 'OCR')} ({ocr_res.get('line_count', 0)} lines), metadata, "
+            f"{forensic_detail}and receipt/document field rules. "
             f"Found {len(indicators)} forensic/consistency signal(s)."
         ),
         "recommendations": [
