@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ExternalLink, FileImage, FileText, Loader2, Newspaper, SearchCheck, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ExternalLink, FileImage, FileText, Loader2, Newspaper, SearchCheck, ShieldAlert, Trash2 } from 'lucide-react';
 import { api } from '../services/api';
 import { useApp } from '../context/AppContext';
 import { ScanResponse } from '../types';
@@ -224,15 +224,50 @@ export const FakeNewsPage: React.FC = () => {
 
       {result && resData && (
         <div className="space-y-5">
-          <div className="saas-card rounded-2xl p-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-sans text-xs font-bold uppercase tracking-wider text-[#123B70]">
-                {t('fakeNews.verdictLabel')}: {resData.verdict}
-              </h3>
-              <span className="font-mono text-xs font-semibold text-[#475569]">
-                {t('fakeNews.mlSignal')}: {resData.ml_misleading_probability}%
-              </span>
+          <div className="saas-card rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-sans text-xs font-bold uppercase tracking-wider text-[#123B70]">
+                  {t('fakeNews.verdictLabel')}: {resData.verdict}
+                </h3>
+                <p className="mt-1 font-sans text-xs text-[#475569]">
+                  Risk Band: <span className="font-semibold text-[#123B70]">{resData.risk_band || result.risk_level}</span>
+                  {' • '}Final Risk Score: <span className="font-mono font-bold text-[#123B70]">{result.risk_score}/100</span>
+                  {' • '}Detection Confidence: <span className="font-mono font-bold text-[#123B70]">{result.detection_confidence}%</span>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-lg border border-slate-200 bg-[#F8FAFC] px-2.5 py-1 font-mono text-xs font-semibold text-[#475569]">
+                  {t('fakeNews.mlSignal')}: {resData.ml_misleading_probability}%
+                </span>
+                {typeof resData.malicious_risk_score === 'number' && (
+                  <span className="rounded-lg border border-blue-200 bg-[#EFF6FF] px-2.5 py-1 font-mono text-xs font-semibold text-[#123B70]">
+                    Security Risk: {resData.malicious_risk_score}/100
+                  </span>
+                )}
+              </div>
             </div>
+
+            {(resData.manual_review_recommended || resData.verdict === 'NEEDS MANUAL REVIEW') && (
+              <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-900">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+                <div>
+                  <span className="font-sans font-bold uppercase tracking-wide">Manual Review Recommended</span>
+                  <p className="mt-0.5 font-serif text-[#78350F]">
+                    {resData.verification_gate?.reasons?.length
+                      ? resData.verification_gate.reasons.join(' ')
+                      : 'Independent primary-source confirmation is recommended before acting on or forwarding this content.'}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {resData.risk_reasoning && (
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-3.5 text-xs">
+                <div className="font-sans font-bold text-[#123B70]">Why It Received This Risk Classification</div>
+                <p className="mt-1 font-serif leading-relaxed text-[#334155]">{resData.risk_reasoning}</p>
+              </div>
+            )}
 
             <div className="space-y-2.5">
               {(resData.highlighted_sentences || []).map((s: any, idx: number) => (
@@ -259,6 +294,57 @@ export const FakeNewsPage: React.FC = () => {
                 </div>
               ))}
             </div>
+
+            {resData.malicious_indicators?.length > 0 && (
+              <div className="rounded-xl border border-red-200 bg-red-50/70 p-3.5 text-xs">
+                <div className="flex items-center gap-1.5 font-sans font-bold text-[#DC2626]">
+                  <ShieldAlert className="h-4 w-4" />
+                  <span>Malicious Content & Security Indicators ({resData.malicious_indicators.length})</span>
+                </div>
+                <ul className="mt-2 space-y-1.5">
+                  {resData.malicious_indicators.map((m: any, i: number) => (
+                    <li key={i} className="font-serif text-[#7F1D1D]">
+                      <span className="font-sans font-semibold">[{m.severity || 'HIGH'}] {m.indicator}:</span> {m.detail}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {(resData.evidence_cross_check || resData.trusted_sources_consulted?.length > 0) && (
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-sans font-bold text-[#123B70]">
+                    <CheckCircle2 className="h-4 w-4 text-[#2563EB]" />
+                    <span>Evidence Cross-Check: {resData.evidence_cross_check?.status || 'Unverified'}</span>
+                  </div>
+                </div>
+                {resData.evidence_cross_check?.note && (
+                  <p className="font-serif text-[#334155]">{resData.evidence_cross_check.note}</p>
+                )}
+                {resData.trusted_sources_consulted?.length > 0 && (
+                  <div>
+                    <div className="font-sans text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                      Trusted Sources Consulted
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      {resData.trusted_sources_consulted.map((src: string, idx: number) => (
+                        <span key={idx} className="rounded-md border border-slate-200 bg-[#F8FAFC] px-2 py-0.5 font-sans text-[11px] text-[#334155]">
+                          {src}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {resData.ocr_validation?.has_ocr && (
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2.5 text-xs">
+                <span className="font-sans font-semibold text-[#123B70]">OCR Cross-Validation ({resData.ocr_validation.alignment}): </span>
+                <span className="font-serif text-[#334155]">{resData.ocr_validation.note}</span>
+              </div>
+            )}
 
             {(resData.ocr?.cleaned_text || resData.ocr?.text) && (
               <div className="mt-4 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF]/60 p-3.5 text-xs">
@@ -297,6 +383,17 @@ export const FakeNewsPage: React.FC = () => {
                     </a>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {resData.limitations?.length > 0 && (
+              <div className="border-t border-slate-200 pt-3 text-xs">
+                <div className="font-sans font-semibold text-[#64748B]">Verification Limitations</div>
+                <ul className="mt-1 list-disc pl-4 space-y-0.5 font-serif text-[#475569]">
+                  {resData.limitations.map((lim: string, i: number) => (
+                    <li key={i}>{lim}</li>
+                  ))}
+                </ul>
               </div>
             )}
           </div>

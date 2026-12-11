@@ -164,7 +164,8 @@ async def scan_fake_news(
     current_user: Optional[User] = Depends(get_optional_user),
 ):
     ocr_info = None
-    combined_text = (text or "").strip()
+    submitted_body = (text or "").strip()
+    combined_text = submitted_body
     input_types = []
     if combined_text or (headline and headline.strip()):
         input_types.append("text")
@@ -173,8 +174,9 @@ async def scan_fake_news(
         img_bytes = await _validate_and_read(image, settings.ALLOWED_DOCUMENT_EXTENSIONS, "document")
         ocr_info = extract_text_from_image_bytes(img_bytes, filename=image.filename)
         input_types.append("document" if image.filename.lower().endswith(".pdf") else "image")
-        if ocr_info.get("text"):
-            combined_text = f"{combined_text}\n{ocr_info['text']}".strip()
+        ocr_clean_or_raw = (ocr_info.get("cleaned_text") or ocr_info.get("text") or "").strip()
+        if ocr_clean_or_raw:
+            combined_text = f"{combined_text}\n{ocr_clean_or_raw}".strip()
 
     if not combined_text and not (headline and headline.strip()):
         if ocr_info is not None:
@@ -185,16 +187,28 @@ async def scan_fake_news(
             raise HTTPException(status_code=400, detail=detail_msg)
         raise HTTPException(status_code=400, detail="Provide a news headline/text or upload a news screenshot.")
 
-    res = analyze_fake_news(combined_text or (headline or ""), headline=headline, check_external=check_external)
+    res = analyze_fake_news(
+        combined_text or (headline or ""),
+        headline=headline,
+        check_external=check_external,
+        ocr_info=ocr_info,
+        submitted_text=submitted_body,
+        language=language,
+    )
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Fake news analysis failed."))
 
     if ocr_info:
         res["ocr"] = ocr_info
     res["explainable_ai"] = {
-        "what_was_detected": f"Fake News / Misinformation Check: {res['verdict']}",
+        "what_was_detected": f"Multi-Stage News & Security Verification: {res['verdict']} ({res.get('risk_band', '')})",
         "evidence_items": [
-            {"source_modality": "fake_news_nlp", "indicator": i["indicator"], "detail": i["detail"], "severity": "MEDIUM"}
+            {
+                "source_modality": "security_gate" if i.get("category") != "nlp_manipulation" else "fake_news_nlp",
+                "indicator": i["indicator"],
+                "detail": i["detail"],
+                "severity": i.get("severity", "MEDIUM"),
+            }
             for i in res.get("indicators", [])
         ],
         "highlighted_spans": [
@@ -206,8 +220,9 @@ async def scan_fake_news(
         ],
         "model_limitations": res.get("limitations", []),
         "confidence_vs_probability_note": (
-            f"Detection Confidence ({res['detection_confidence']}%) reflects linguistic signal clarity; "
-            f"Risk Score ({res['risk_score']}/100) estimates misinformation likelihood."
+            f"Detection Confidence ({res['detection_confidence']}%) reflects extracted signal clarity; "
+            f"Final Risk Score ({res['risk_score']}/100, {res.get('risk_band', 'Evaluated')}) fuses Stage 1 NLP "
+            f"({res.get('misinformation_risk_score', 0)}/100) and Stage 2 Malicious Security ({res.get('malicious_risk_score', 0)}/100)."
         ),
         "recommended_actions": res.get("recommendations", []),
         "shap_explanations": [res["shap_explanation"]] if res.get("shap_explanation", {}).get("shap_supported") else [],

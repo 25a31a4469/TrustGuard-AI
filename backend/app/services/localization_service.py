@@ -88,6 +88,14 @@ PHRASE_DICT: Dict[str, Dict[str, str]] = {
         "ml": "സ്ഥിരീകരിക്കാനായില്ല",
         "bn": "যাচাই করা সম্ভব হয়নি",
     },
+    "NEEDS MANUAL REVIEW": {
+        "hi": "मैनुअल समीक्षा आवश्यक",
+        "te": "మాన్యువల్ సమీక్ష అవసరం",
+        "ta": "கைமுறை சரிபார்ப்பு தேவை",
+        "kn": "ಮ್ಯಾನ್ಯುವಲ್ ಪರಿಶೀಲನೆ ಅಗತ್ಯ",
+        "ml": "മാനുവൽ പരിശോധന ആവശ്യമാണ്",
+        "bn": "ম্যানুয়াল পর্যালোচনা প্রয়োজন",
+    },
     "Possible synthetic audio": {
         "hi": "संभावित सिंथेटिक (AI) ऑडियो",
         "te": "కృత్రిమ (AI) ఆడియో అయ్యే అవకాశం ఉంది",
@@ -252,6 +260,8 @@ def localize_scan_result(
     add_slot("category", None, threat_category)
     if result.get("explanation"):
         add_slot("field", (result, "explanation"), result["explanation"])
+    if result.get("risk_reasoning") and result.get("risk_reasoning") != result.get("explanation"):
+        add_slot("field", (result, "risk_reasoning"), result["risk_reasoning"])
     if result.get("verdict"):
         add_slot("field", (result, "verdict"), result["verdict"])
 

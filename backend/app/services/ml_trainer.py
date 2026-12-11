@@ -21,13 +21,31 @@ import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from app.config import settings
 
 
-FAKE_NEWS_TRAINING_SAMPLES: list[Tuple[str, int]] = [
+def _deduplicate_text_samples(samples: list[Tuple[str, int]]) -> list[Tuple[str, int]]:
+    """Remove duplicate or conflicting-label texts cleanly while preserving deterministic order."""
+    seen: dict[str, int] = {}
+    clean: list[Tuple[str, int]] = []
+    for text, label in samples:
+        norm = " ".join((text or "").split()).strip().lower()
+        if not norm:
+            continue
+        if norm in seen:
+            # Drop contradictory duplicate labels cleanly if any exist
+            continue
+        seen[norm] = int(label)
+        clean.append((text.strip(), int(label)))
+    return clean
+
+
+_RAW_FAKE_NEWS_SAMPLES: list[Tuple[str, int]] = [
+    # --- Misinformation, Viral Hoaxes & Sensational Fabrications (1) ---
     ("BREAKING: Forward this to 10 WhatsApp groups immediately or your SIM card will be deactivated tonight!", 1),
     ("SHOCKING TRUTH: Doctors hate this secret miracle herb that cures diabetes and cancer in 48 hours!!", 1),
     ("URGENT ALERT: RBI has officially announced all 500 rupee notes will be banned starting midnight today!", 1),
@@ -50,6 +68,42 @@ FAKE_NEWS_TRAINING_SAMPLES: list[Tuple[str, int]] = [
     ("EMERGENCY: ATM machines across India will remain closed for 15 days due to cyber ransomware attack!", 1),
     ("VIRAL CLAIM: UNESCO declared Indian national anthem best in the universe minutes ago, share to show pride!!", 1),
     ("LOCKDOWN CONFIRMED: Home Ministry ordered complete national curfew from tomorrow morning, hoard groceries!", 1),
+    # --- Malicious Phishing, Banking/Gov Impersonation, Financial & Medical Scams (1) ---
+    ("Dear customer, your SBI YONO netbanking KYC expires today. Verify PAN and OTP at http://sbi-kyc-update.xyz/login to avoid freeze.", 1),
+    ("HDFC Bank security notice: Your debit card is suspended. Click http://hdfc-verify.top/otp immediately to reactivate account.", 1),
+    ("ICICI account alert: Unauthorized login attempt detected. Share your 6 digit OTP right now to block transfer.", 1),
+    ("UIDAI Warning: Update Aadhaar biometrics at http://uidai-aadhaar-verify.top/update within 24 hours or number will be deactivated.", 1),
+    ("TRAI Official Notice: Your mobile SIM will be disconnected in 2 hours due to illegal misuse. Press 9 and pay security deposit.", 1),
+    ("CBI Narcotics Cyber Cell Alert: Your Aadhaar is linked to a seized customs parcel. Join Skype call for digital arrest verification and transfer bail.", 1),
+    ("Mumbai Police Cyber Wing Warrant: Pay compounding fee via UPI QR immediately to cancel arrest order against your PAN.", 1),
+    ("Double your money in 15 days! Guaranteed 40 percent weekly profit in our verified crypto trading pool. Send USDT or UPI deposit today.", 1),
+    ("Work from home job offer: Earn Rs 8000 daily liking YouTube videos and joining Telegram prepaid investment tasks.", 1),
+    ("PM Free Student Scholarship Scheme 2026: Claim Rs 15000 government grant by paying Rs 299 processing fee before 6 PM.", 1),
+    ("Congratulations! Your mobile number won Rs 25 Lakh KBC WhatsApp lottery prize. Pay processing tax to claim.", 1),
+    ("Enter your UPI PIN on PhonePe to receive your Rs 12000 electricity bill cashback refund instantly.", 1),
+    ("Income Tax Department refund notice: Click https://bit.ly/incometax-refund-kyc and enter netbanking credentials to receive Rs 18450.", 1),
+    ("Amazon HR Placement Cell: Pay refundable registration fee of Rs 1499 for guaranteed internship offer letter.", 1),
+    ("Dangerous medical advice: Stop taking prescribed diabetes insulin immediately and drink warm bleach drops daily to cure sugar permanently.", 1),
+    ("Cancer patients advised to quit chemotherapy and consume boiled kerosene herb extract for instant recovery.", 1),
+    ("NPCI Cashback Notice: Scan this QR code and authorize UPI collect request of Rs 4999 to activate subsidy.", 1),
+    ("Reserve Bank Emergency Freeze: All private bank transfers suspended tonight, move savings to safe wallet link immediately.", 1),
+    ("EPFO PF Claim Alert: Update bank account and CVV at http://epfo-claim-portal.info/login to unlock pending balance.", 1),
+    ("Urgent Airline Relief Fund: Click tinyurl link and submit Aadhaar number plus OTP for guaranteed compensation voucher.", 1),
+    ("WhatsApp Admin Lottery: You were selected for free iPhone 16 Pro giveaway, pay Rs 999 courier charge now.", 1),
+    ("SEBI Registered VIP Stock Tips: Deposit minimum Rs 10000 for guaranteed 200 percent monthly return.", 1),
+    ("Ministry of Education Notice: Pay portal verification fee to validate college degree certificate on third-party link.", 1),
+    ("Urgent bank manager call follow-up: Do not disconnect call and share SMS verification PIN to cancel fraud.", 1),
+    ("Corona new variant kills in 10 minutes unless you gargle hydrogen peroxide solution daily, forward to everyone!", 1),
+    ("Election voter ID cancellation warning: Update details on unverified .click domain before midnight to retain voting rights.", 1),
+    ("Paytm wallet permanent closure notice: Complete KYC verification via suspicious APK link in SMS.", 1),
+    ("Free 5000 rupees government health card voucher: Submit ATM card number and expiry to receive credit.", 1),
+    ("RBI official circular leak: Coin shortage forces 2000 percent tax on cash withdrawals starting Monday.", 1),
+    ("Secret stock insider tip: Invest in guaranteed risk-free binary trading platform with instant withdrawal promise.", 1),
+    ("Your electricity connection will be cut tonight at 9 PM because last bill update failed. Call agent number and install AnyDesk.", 1),
+    ("Remote support required for bank KYC update: Download TeamViewer QuickSupport and approve UPI request.", 1),
+    ("State Police e-Challan pending: Pay reduced fine on http://parivahan-challan-pay.xyz/fine within 3 hours.", 1),
+    ("Gas agency subsidy verification: Share OTP sent to your registered mobile to stop LPG connection suspension.", 1),
+    # --- Genuine Institutional News, Advisories & Factual Reporting (0) ---
     ("The Reserve Bank of India kept the repo rate unchanged at 6.5 percent following its bi-monthly monetary policy review.", 0),
     ("ISRO successfully placed the weather observation satellite into geostationary transfer orbit from Sriharikota.", 0),
     ("According to the Ministry of Finance press release, quarterly GST collections rose 8.4 percent year-on-year.", 0),
@@ -72,7 +126,60 @@ FAKE_NEWS_TRAINING_SAMPLES: list[Tuple[str, int]] = [
     ("Fact-checkers noted that an old 2019 flood video was being recirculated out of context on social media.", 0),
     ("The university examination controller published the semester timetable on the official academic portal.", 0),
     ("Public transit authorities announced smart-card recharge counters at twelve suburban metro stations.", 0),
+    ("Reserve Bank of India published its monthly bulletin summarizing domestic liquidity conditions on rbi.org.in.", 0),
+    ("PIB Fact Check clarified in an official statement that no nationwide shutdown of ATM networks has been announced.", 0),
+    ("Indian Space Research Organisation completed static fire testing of the Vikas rocket engine at Mahendragiri.", 0),
+    ("Ministry of Health and Family Welfare reminded citizens to consult licensed doctors rather than unverified online remedies.", 0),
+    ("CERT-In issued an advisory encouraging organizations to patch browser vulnerabilities and monitor suspicious email links.", 0),
+    ("UIDAI clarified that official Aadhaar updates should only be performed on uidai.gov.in or authorized Seva Kendras.", 0),
+    ("The banking ombudsman reiterated that legitimate banks never ask customers to share OTPs, PINs, or CVV over phone calls.", 0),
+    ("National Cyber Crime Reporting Portal advised citizens to dial 1930 promptly after unauthorized financial transactions.", 0),
+    ("Securities and Exchange Board of India cautioned retail investors against unregistered social media groups promising fixed returns.", 0),
+    ("Delhi Metro Rail Corporation updated weekend operating hours on the Airport Express line in an official press note.", 0),
+    ("The Ministry of Electronics and Information Technology released draft guidelines on synthetic media watermarking for public feedback.", 0),
+    ("Telecom Regulatory Authority of India advised subscribers not to respond to automated threats of immediate SIM disconnection.", 0),
+    ("State disaster management agencies conducted mock earthquake safety exercises across government schools.", 0),
+    ("Researchers at IIT Madras published experimental results on sodium-ion battery cathode stability in a peer-reviewed journal.", 0),
+    ("The India Meteorological Department forecast normal monsoon onset dates across Kerala in its seasonal outlook.", 0),
+    ("Public sector banks launched customer awareness drives explaining how to verify official HTTPS website domains.", 0),
+    ("Central Board of Secondary Education released exam date sheets exclusively on cbse.gov.in.", 0),
+    ("National Highways Authority completed toll plaza electronic lane maintenance along the national highway corridor.", 0),
+    ("City water supply board announced scheduled chlorination inspection across eastern reservoirs next Wednesday.", 0),
+    ("Peer-reviewed clinical trials showed improved blood glucose management when patients combined prescribed medication with medical supervision.", 0),
+    ("Ministry of External Affairs updated passport appointment scheduling procedures on passportindia.gov.in.", 0),
+    ("Port authorities reported smooth cargo container throughput during the third quarter logistics review.", 0),
+    ("Department of Telecommunications launched awareness campaigns warning citizens about fake international courier scam calls.", 0),
+    ("A joint cyber policing workshop highlighted common indicators of QR code payment traps and lookalike login pages.", 0),
+    ("Indian Council of Medical Research published updated dietary guidelines focusing on reduced added sugar and sodium intake.", 0),
+    ("The state transport corporation introduced fifty electric buses on major intercity routes this quarter.", 0),
+    ("Election Commission officials reminded voters to check polling booth information strictly through official eci.gov.in portals.", 0),
+    ("Railway Protection Force conducted passenger safety awareness sessions at major junction stations.", 0),
+    ("The meteorological center reported clear sky conditions and moderate coastal winds over the weekend.", 0),
+    ("Financial literacy educators emphasized verifying loan eligibility solely through regulated bank branches.", 0),
+    ("The national statistical office published consumer price index figures for the previous quarter.", 0),
+    ("Hospital infection-control committees reviewed routine sterilization protocols during their quarterly audit.", 0),
+    ("The municipal health department organized free preventive blood pressure screening camps at civic centers.", 0),
+    ("Software security teams patched an authentication redirect bug following responsible vulnerability disclosure.", 0),
+    ("Reserve Bank of India advises bank customers never to share OTP, UPI PIN, or CVV over phone calls or SMS links.", 0),
+    ("CERT-In advisory warns citizens never to click suspicious KYC links even when senders claim to be bank staff.", 0),
+    ("Good morning! Reaching home at 7 PM after office meeting. Let us have dinner together tonight.", 0),
+    ("Urgent reminder: please bring your signed physics lab notebook and calculator to college tomorrow morning at 9 AM.", 0),
+    ("Hey Mom, our local SBI bank branch closes early at 2 PM today for holiday eve, so let us visit tomorrow.", 0),
+    ("Happy Diwali! Wishing your entire family health, peace, and prosperity throughout this festive season.", 0),
+    ("College administration shared the revised exam hall seating chart on the campus notice board this afternoon.", 0),
+    ("Doctor advised drinking plenty of warm water, resting well, and completing the prescribed five-day medicine course.", 0),
+    # --- Matching extra subtle threat/scam variations to preserve strict 50/50 balance (1) ---
+    ("Your Paytm KYC is pending and wallet stops in 2 hours. Tap this verify link and enter 6-digit SMS code.", 1),
+    ("Official Govt Grant Alert: You are shortlisted for Rs 25000 youth aid. Pay Rs 199 verification fee via UPI now.", 1),
+    ("Urgent courier customs hold: Call Mumbai Narcotics Skype desk right now and transfer clearance deposit.", 1),
+    ("Breaking cure secret: Quit hospital chemotherapy and take boiled kerosene herb mix for guaranteed recovery.", 1),
+    ("Work from home part-time task scam: Earn Rs 6500 daily rating apps on Telegram after paying Rs 1000 deposit.", 1),
+    ("Income Tax e-refund approved for Rs 14200: Submit ATM card PIN and expiry on third-party link immediately.", 1),
+    ("SIM deactivation notice: Your Airtel number blocks at 8 PM unless you dial forwarding code and share OTP.", 1),
+    ("Reserve Bank emergency rule: Transfer all savings to safe custody UPI ID before midnight banking freeze.", 1),
 ]
+
+FAKE_NEWS_TRAINING_SAMPLES: list[Tuple[str, int]] = _deduplicate_text_samples(_RAW_FAKE_NEWS_SAMPLES)
 
 
 SCAM_TEXT_TRAINING_SAMPLES: list[Tuple[str, str]] = [
@@ -253,14 +360,39 @@ class ModelRegistry:
     def __init__(self, models_dir: Path):
         self.models_dir = models_dir
         self.fake_news_pipeline: Pipeline | None = None
+        self.fake_news_calibrator: LogisticRegression | None = None
         self.scam_text_pipeline: Pipeline | None = None
         self.audio_pipeline: Pipeline | None = None
         self.phishing_pipeline: Pipeline | None = None
         self.image_forensic_pipeline: Pipeline | None = None
         self.video_forensic_pipeline: Pipeline | None = None
+        self._models_info: Dict[str, Any] | None = None
+
+    def predict_fake_news_calibrated_proba(self, text: str) -> Tuple[float, float]:
+        """Return (platt_calibrated_prob, base_model_prob) for misinformation/malicious text."""
+        self.ensure_models_loaded()
+        assert self.fake_news_pipeline is not None
+        raw_prob = float(self.fake_news_pipeline.predict_proba([text])[0][1])
+        if self.fake_news_calibrator is None:
+            return raw_prob, raw_prob
+        logit = float(self.fake_news_pipeline.decision_function([text])[0])
+        cal_prob = float(self.fake_news_calibrator.predict_proba([[logit]])[0][1])
+        return cal_prob, raw_prob
 
     def ensure_models_loaded(self) -> Dict[str, Any]:
-        fn_path = self.models_dir / "fake_news_clf.joblib"
+        # Return cached in-memory models cleanly so API requests never re-read .joblib files from disk
+        if (
+            self._models_info is not None
+            and self.fake_news_pipeline is not None
+            and self.scam_text_pipeline is not None
+            and self.audio_pipeline is not None
+            and self.phishing_pipeline is not None
+            and self.image_forensic_pipeline is not None
+            and self.video_forensic_pipeline is not None
+        ):
+            return self._models_info
+
+        fn_path = self.models_dir / "fake_news_clf_v2.joblib"
         sc_path = self.models_dir / "scam_text_clf.joblib"
         au_path = self.models_dir / "audio_forensic_clf.joblib"
         ph_path = self.models_dir / "phishing_url_clf.joblib"
@@ -268,16 +400,35 @@ class ModelRegistry:
         vd_path = self.models_dir / "video_forensic_clf.joblib"
 
         if fn_path.exists():
-            self.fake_news_pipeline = joblib.load(fn_path)
+            bundle = joblib.load(fn_path)
+            if isinstance(bundle, dict) and "pipeline" in bundle:
+                self.fake_news_pipeline = bundle["pipeline"]
+                self.fake_news_calibrator = bundle.get("calibrator")
+            else:
+                self.fake_news_pipeline = bundle
+                self.fake_news_calibrator = None
         else:
             texts = [t for t, _ in FAKE_NEWS_TRAINING_SAMPLES]
-            labels = [y for _, y in FAKE_NEWS_TRAINING_SAMPLES]
-            self.fake_news_pipeline = Pipeline([
-                ("tfidf", TfidfVectorizer(ngram_range=(1, 2), max_features=3000, stop_words="english")),
-                ("clf", LogisticRegression(C=2.0, max_iter=500, random_state=42)),
+            labels = np.array([y for _, y in FAKE_NEWS_TRAINING_SAMPLES], dtype=int)
+            base_factory = lambda: Pipeline([
+                ("tfidf", TfidfVectorizer(ngram_range=(1, 2), max_features=5000, sublinear_tf=True, stop_words="english")),
+                ("clf", LogisticRegression(C=2.0, max_iter=600, random_state=42)),
             ])
+            # Fit Platt sigmoid calibrator strictly on 5-fold out-of-fold validation logits
+            skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+            oof_logits = cross_val_predict(
+                base_factory(), texts, labels, cv=skf, method="decision_function"
+            )
+            calibrator = LogisticRegression(C=1.0, max_iter=300, random_state=42)
+            calibrator.fit(np.asarray(oof_logits).reshape(-1, 1), labels)
+
+            self.fake_news_pipeline = base_factory()
             self.fake_news_pipeline.fit(texts, labels)
-            joblib.dump(self.fake_news_pipeline, fn_path)
+            self.fake_news_calibrator = calibrator
+            joblib.dump(
+                {"pipeline": self.fake_news_pipeline, "calibrator": calibrator},
+                fn_path,
+            )
 
         if sc_path.exists():
             self.scam_text_pipeline = joblib.load(sc_path)
@@ -335,14 +486,15 @@ class ModelRegistry:
             self.video_forensic_pipeline.fit(X_vd, y_vd)
             joblib.dump(self.video_forensic_pipeline, vd_path)
 
-        return {
-            "fake_news_model": "TF-IDF + LogisticRegression (curated baseline v1.1)",
+        self._models_info = {
+            "fake_news_model": "TF-IDF + LogisticRegression + 5-Fold OOF Platt Calibration (v2.0)",
             "scam_text_model": "TF-IDF + LogisticRegression (multi-class scam baseline v1.1)",
             "audio_forensic_model": "Librosa Acoustic Features + RandomForest (calibrated baseline v1.1)",
             "phishing_url_model": "Structural URL Features + LogisticRegression (curated baseline v1.0)",
             "image_forensic_model": "ELA/FFT/Noise Features + RandomForest + YuNet ONNX (calibrated baseline v1.0)",
             "video_forensic_model": "Temporal/Facial/AV-Sync Features + RandomForest (calibrated baseline v1.0)",
         }
+        return self._models_info
 
 
 model_registry = ModelRegistry(settings.ML_MODELS_DIR)

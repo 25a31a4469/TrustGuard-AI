@@ -68,7 +68,10 @@ def _evaluate_binary_pipeline(
     cv_acc = cross_val_score(pipeline_factory(), X_train, y_train, cv=skf, scoring="accuracy")
     cv_f1 = cross_val_score(pipeline_factory(), X_train, y_train, cv=skf, scoring="f1")
 
-    cm = confusion_matrix(y_test, y_test_pred, labels=[0, 1]).tolist()
+    cm = confusion_matrix(y_test, y_test_pred, labels=[0, 1])
+    tn, fp, fn, tp = cm.ravel()
+    cm_train = confusion_matrix(y_train, y_train_pred, labels=[0, 1])
+    _, _, fn_train, tp_train = cm_train.ravel()
     test_roc_auc = round(float(roc_auc_score(y_test, y_test_prob)), 4) if len(set(y_test)) > 1 else None
     train_roc_auc = round(float(roc_auc_score(y_train, y_train_prob)), 4) if len(set(y_train)) > 1 else None
 
@@ -89,6 +92,7 @@ def _evaluate_binary_pipeline(
             "precision": round(float(precision_score(y_train, y_train_pred, zero_division=0)), 4),
             "recall": round(float(recall_score(y_train, y_train_pred, zero_division=0)), 4),
             "f1_score": round(float(f1_score(y_train, y_train_pred, zero_division=0)), 4),
+            "false_negative_rate": round(float(fn_train / max(1, fn_train + tp_train)), 4),
             "roc_auc": train_roc_auc,
         },
         "validation_metrics": {
@@ -102,10 +106,11 @@ def _evaluate_binary_pipeline(
             "precision": round(float(precision_score(y_test, y_test_pred, zero_division=0)), 4),
             "recall": round(float(recall_score(y_test, y_test_pred, zero_division=0)), 4),
             "f1_score": round(float(f1_score(y_test, y_test_pred, zero_division=0)), 4),
+            "false_negative_rate": round(float(fn / max(1, fn + tp)), 4),
             "roc_auc": test_roc_auc,
             "confusion_matrix": {
                 "labels": ["Benign / Authentic (0)", "Flagged / Threat (1)"],
-                "matrix": cm,
+                "matrix": cm.tolist(),
             },
         },
         "evaluation_date": datetime.now(timezone.utc).isoformat(),
@@ -125,14 +130,14 @@ def get_model_evaluations(force_recompute: bool = False) -> Dict[str, Any]:
     reports.append(_evaluate_binary_pipeline(
         model_id="fake_news",
         model_name="Fake News Classifier",
-        version="v1.1-tfidf-logreg",
-        dataset_name="Curated Misinformation & Factual News Benchmark Corpus",
-        dataset_disclosure="Small curated headline/article corpus; reflects performance on documented viral claim styles rather than open-web breaking news.",
+        version="v2.0-tfidf-logreg-calibrated",
+        dataset_name="Balanced Misinformation, Scam/Phishing & Verified News Corpus (110+ deduplicated)",
+        dataset_disclosure="Curated multi-category corpus covering viral hoaxes, phishing/banking impersonation, financial/medical scams, and genuine institutional news; paired in production with Stage 2–5 rule & evidence gates.",
         X=fn_texts,
         y=fn_labels,
         pipeline_factory=lambda: Pipeline([
-            ("tfidf", TfidfVectorizer(ngram_range=(1, 2), max_features=3000, stop_words="english")),
-            ("clf", LogisticRegression(C=2.0, max_iter=500, random_state=42)),
+            ("tfidf", TfidfVectorizer(ngram_range=(1, 2), max_features=5000, sublinear_tf=True, stop_words="english")),
+            ("clf", LogisticRegression(C=2.0, max_iter=600, random_state=42)),
         ]),
     ))
 
